@@ -1,0 +1,579 @@
+#!/usr/bin/env python3
+"""A local project registry for Unix workstations."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess as sp
+import sys
+import tempfile
+
+VERSION = "0.1.3"
+SLUG = r"[a-z0-9][a-z0-9._-]*"
+REPO = r"[\w.-]+/[\w.-]+"
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def encode(data):
+    return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+
+
+def digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def read(file):
+    require(not file.is_symlink(), "refusing symbolic link")
+    return file.read_text() if file.exists() else ""
+
+
+def replace(file, before, content):
+    with tempfile.NamedTemporaryFile("w", dir=file.parent, delete=False) as out:
+        temp = Path(out.name)
+        try:
+            out.write(content)
+            out.flush()
+            os.fsync(out.fileno())
+            require(read(file) == before, "concurrent edit, rerun")
+            os.replace(temp, file)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def run(*cmd, optional=False):
+    try:
+        result = sp.run(cmd, text=True, capture_output=True, timeout=60, stdin=sp.DEVNULL,
+                        env=dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0"))
+    except (OSError, sp.TimeoutExpired):
+        raise ValueError(f"{cmd[0]} unavailable") from None
+    if optional and result.returncode == 1:
+        return ""
+    require(result.returncode == 0, f"{cmd[0]} command failed")
+    return result.stdout.strip()
+
+
+def client(*args):
+    return json.loads(run(*args, "--json"))
+
+
+def origin(value):
+    clean = re.sub(r"^(?:git@github\.com:|https://github\.com/|ssh://git@github\.com/)", "", value)
+    return clean.removesuffix(".git").casefold()
+
+
+def indirect(path):
+    for part in (*reversed(path.parents), path):
+        if part.is_symlink():
+            return part
+    return None
+
+
+def reserved(project):
+    return {Path(os.path.expanduser(raw).casefold())
+            for raw in (project["path"], *project.get("paths", {}).values())}
+
+
+def guarded(path, rows):
+    folded = Path(str(path).casefold())
+    return any(folded.is_relative_to(r) for p in rows if p["restricted"] for r in reserved(p))
+
+
+def direct_repository(root):
+    meta = root/".git"
+    return (not indirect(root) and not meta.is_symlink() and (not meta.exists() or
+            meta.is_dir() and not any((meta/name).is_symlink()
+                                      for name in ("config", "config.worktree", "worktrees", "HEAD"))))
+
+
+def location(p, machine):
+    if machine == "default" and sys.platform == "darwin":
+        machine = "mac"
+    return os.path.abspath(os.path.expanduser(p.get("paths", {}).get(machine, p["path"])))
+
+
+def names(p):
+    return [p["id"], p["name"], *p.get("aliases", [])]
+
+
+def check(data):
+    require(data["version"] == 1, "unsupported format")
+    protected = {root for p in data["projects"] if p.get("restricted") for root in reserved(p)}
+    seen = {}
+    ids = set()
+    for p in data["projects"]:
+        key = p["id"]
+        require(re.fullmatch(SLUG, key) and key not in ids, "invalid or repeated id")
+        ids.add(key)
+        require(type(p["restricted"]) is bool and type(p["board"]) is bool, "invalid flags")
+        require(p["state"] in ("active", "paused", "archived"), "invalid state")
+        require(not p.get("board") or (p.get("remote") and not p.get("restricted")), "unsafe board")
+        require(p["purpose"].strip() and not re.search(r"[|\r\n]", p["purpose"]), "invalid purpose")
+        for raw in [p["path"], *p.get("paths", {}).values()]:
+            require(raw.startswith(("/", "~/")) and ".." not in Path(raw).parts
+                    and not re.search(r"[|`\r\n]", raw), "expected an absolute or ~/ path")
+        labels = [("name", name.strip().casefold()) for name in names(p)]
+        if p.get("remote"):
+            require(re.fullmatch(REPO, p["remote"]), "expected owner/repo")
+            labels.append(("remote", origin(p["remote"])))
+        for path in reserved(p):
+            if not p["restricted"]:
+                require(not any(path.is_relative_to(r) or r.is_relative_to(path)
+                                for r in protected), "restricted path overlap")
+            labels.append(("path", str(path)))
+        for label in labels:
+            require(label[1] and seen.setdefault(label, key) == key, "project collision: "+label[0])
+    for p in data["projects"]:
+        require(set(p.get("related", [])) <= ids, "unknown relationship")
+
+
+def inspect(p):
+    path = Path(p["path"])
+    require(not p.get("restricted"), "route only")
+    require(direct_repository(path) and path.is_dir(), "missing or indirect checkout")
+    if not (path / ".git").exists():
+        require(not p.get("remote"), "missing Git checkout")
+        return
+    require((path/".git").is_dir(), "expected a primary Git directory")
+    require(run("git", "-C", path, "rev-parse", "--show-toplevel") == str(path), "wrong root")
+    require(run("git", "-C", path, "worktree", "list", "--porcelain", "-z").split("\0")[0]
+            == "worktree "+str(path), "expected primary checkout")
+    refs = run("git", "-C", path, "config", "--get-all", "remote.origin.url", optional=True)
+    if refs:
+        require(re.match(r"^(git@github\.com:|https://github\.com/|ssh://git@github\.com/)", refs),
+                "unsupported origin")
+        actual = run("git", "-C", path, "remote", "get-url", "--all", "origin")
+        require(actual == refs, "redirected origin")
+    require(origin(refs) == origin(p.get("remote") or ""), "origin mismatch")
+
+
+def find(rows, query):
+    needle = " ".join(query.casefold().split())
+    require(needle, "empty query")
+    matches = {}
+    def hit(p, why):
+        matches[p["id"]] = dict(project=p, reason=why)
+    for p in rows:
+        if needle in [n.casefold() for n in names(p)]:
+            hit(p, "name")
+        if p.get("remote") and origin(query) == origin(p["remote"]):
+            hit(p, "repository")
+    if query.startswith(("/", "~", ".")):
+        path = Path(os.path.abspath(os.path.expanduser(query)))
+        # Only follow a user-supplied alias to a known public root. Never follow
+        # links at a registered root or descend into a protected destination.
+        if not guarded(path, rows):
+            link = indirect(path)
+            if link:
+                target = Path(os.path.abspath(link.parent/os.readlink(link)))
+                require(any(target == Path(p["path"]) and not p["restricted"] for p in rows),
+                        "unknown indirect destination")
+                path = target/path.relative_to(link)
+                require(not guarded(path, rows) and not indirect(path), "unsafe destination")
+        for p in rows:
+            if path.is_relative_to(p["path"]):
+                if not p["restricted"]:
+                    inspect(p)
+                hit(p, "path")
+        if not matches and not guarded(path, rows):
+            for p in rows:
+                primary = Path(p["path"])
+                if p["restricted"] or not (primary/".git").is_dir():
+                    continue
+                worktrees = run("git", "-C", primary, "worktree", "list", "--porcelain", "-z")
+                for block in worktrees.split("\0\0"):
+                    first = block.split("\0")[0]
+                    if not first.startswith("worktree ") or not path.is_relative_to(first[9:]):
+                        continue
+                    inspect(p)
+                    tree = Path(first[9:])
+                    require(not guarded(tree, rows) and not indirect(tree) and not (tree/".git").is_symlink()
+                            and "\0prunable" not in block, "unsafe worktree")
+                    def common(root):
+                        return run("git", "-C", root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+                    require(run("git", "-C", tree, "rev-parse", "--show-toplevel") == str(tree)
+                            and common(tree) == common(primary), "stale worktree")
+                    hit(p, "worktree")
+    elif not matches:
+        for p in rows:
+            text = " ".join([*names(p), p["purpose"]]).casefold()
+            if all(word in text for word in needle.split()):
+                hit(p, "keywords")
+    require(len(matches) == 1, "ambiguous: "+", ".join(matches) if matches else "no match")
+    return next(iter(matches.values()))
+
+
+def outputs(data, folder, original):
+    """Own only the delimited table and the board file. Detect edits before writes."""
+    index, tasks = folder/"index.md", folder/"tasks.json"
+    old, board = read(index), read(tasks)
+    header = data.get("map", {})
+    lines = [header.get("columns", "| Project | Purpose | Path | Remote |"), "| --- | --- | --- | --- |"]
+    entries = []
+    for p in data["projects"]:
+        repo = p.get("remote")
+        primary = p.get("paths", {}).get(data.get("view_machine", "mac"), p["path"])
+        if p.get("map", True):
+            link = f"[{repo}](https://github.com/{repo})" if repo else header.get("local", "Local")
+            path = primary.removeprefix(header.get("prefix", ""))
+            state = "" if p["state"] == "active" else " ("+p["state"]+")"
+            lines.append(f'| {p["id"]} | {p["purpose"]}{state} | `{path}` | {link} |')
+        if p.get("board") and (p["state"] == "active" or p.get("history")):
+            entries.append(dict(p.get("task_options", {}), name=p["id"], repo=repo,
+                                path=primary, what=p.get("tasks", p["purpose"])))
+    target = encode(dict(data.get("tasks", {}), projects=entries))
+    table = "\n".join(lines)+"\n"
+    marker = f"<!-- pk {digest(original)} {digest(table)} {digest(target)} -->\n"
+    end = "<!-- /pk -->"
+    block = marker + table + end
+    if old:
+        match = re.search(r"<!-- pk ([a-f0-9]{64}) ([a-f0-9]{64}) ([a-f0-9]{64}) -->\n(.*?)<!-- /pk -->", old, re.S)
+        require(match and old.count("<!-- pk ") == old.count(end) == 1, "unmanaged index")
+        require(digest(match[4]) == match[2], "table edited outside registry")
+        require(not board or board == target or digest(board) == match[3], "board edited outside registry")
+        new = old[:match.start()] + block + old[match.end():]
+    else:
+        require(not board or board == target, "unmanaged board")
+        new = "# Projects\n\n"+block+"\n"
+    return [(tasks, board, target), (index, old, new)]
+
+
+def update(data, a):
+    projects = data["projects"]
+    p = next((p for p in projects if p["id"] == a.key), None)
+    if a.action == "add":
+        new = dict(id=a.key, name=a.name or a.key, purpose=a.purpose, aliases=a.alias,
+                   path=a.path, remote=a.remote, state="active", kind=a.kind, related=a.related,
+                   boundary=a.boundary, tracker="github" if a.board else a.tracker,
+                   board=a.board, bb=a.bb, profile="dev" if a.dev else None, restricted=False)
+        require(not p or p == new, "id exists with different settings")
+        if not p:
+            projects.append(new)
+        p = new
+    elif a.action in ("archive", "move"):
+        require(p, "unknown id")
+        require(not p.get("restricted"), "route only")
+        if a.action == "move":
+            old = location(p, a.machine)
+            require(old == os.path.abspath(os.path.expanduser(a.path)) or not os.path.lexists(old),
+                    "old checkout still exists")
+        if a.action == "archive":
+            p["state"] = "archived"
+        elif a.machine == "default":
+            if sys.platform == "darwin" and "mac" in p.get("paths", {}):
+                p["paths"]["mac"] = a.path
+            else:
+                p["path"] = a.path
+        else:
+            p.setdefault("paths", {})[a.machine] = a.path
+    check(data)
+    if a.action in ("move", "add"):
+        inspect(dict(p, path=location(p, a.machine)))
+    return p
+
+
+def bb_alias(raw, primary, rows):
+    path = Path(os.path.normpath(raw))
+    for _ in range(40):
+        if not path.is_absolute() or guarded(path, rows):
+            return False
+        if str(path).casefold() == primary.casefold():
+            return True
+        link = indirect(path)
+        if not link:
+            return False
+        path = Path(os.path.abspath(link.parent/os.readlink(link)/path.relative_to(link)))
+    raise ValueError("unresolved BB alias")
+
+
+def bb_matches(p, rows, host=None):
+    expected = origin(p.get("remote") or "")
+    found = []
+    for row in client("bb", "project", "list"):
+        sources = [s for s in row["sources"] if (not host or s.get("hostId") == host)
+                   and s["type"] == "local_path"]
+        claims = {origin(item["gitRemoteUrl"]) for item in (row, *row["sources"])
+                  if item.get("gitRemoteUrl")}
+        same = any(bb_alias(s["path"], p["path"], rows) for s in sources)
+        if same or row["name"].casefold() in [n.casefold() for n in names(p)] or expected and expected in claims:
+            require(claims == ({expected} if expected else set()), "BB origin conflict")
+            require(len(sources) == 1, "BB source conflict")
+            found.append((row, sources[0]))
+    require(len(found) <= 1, "BB duplicate")
+    return found
+
+
+def bb_plan(p, a, rows):
+    require(p.get("bb") and a.host, "BB connection and explicit --host required")
+    found = bb_matches(p, rows, a.host)
+    if not found:
+        require(not a.previous, "previous BB source missing")
+        return ["bb", "project", "create", "--name", p["id"], "--root", p["path"], "--machine", a.host]
+    row, src = found[0]
+    if src["path"] != p["path"]:
+        require(a.previous == src["path"] and not guarded(Path(a.previous), rows) and not os.path.lexists(a.previous)
+                and row["name"].casefold() == p["id"].casefold(), "BB path conflict")
+        return ["bb", "project", "source", "update", row["id"], src["id"], "--path", p["path"]]
+    return []
+
+
+def connector(p, a, folder, rows):
+    require(p and p["state"] == "active", "select one active project")
+    inspect(p)
+    root = Path(p["path"])
+    if a.connect == "links":
+        require(p["profile"] == "dev", "dev profile required")
+        skills, link = root/".agents/skills", root/".claude/skills"
+        require(not indirect(skills) and not indirect(link.parent), "indirect skills directory")
+        if link.is_symlink():
+            require(os.readlink(link) == "../.agents/skills", "existing client link")
+            if skills.is_dir():
+                return []
+        else:
+            require(not link.exists(), "preserve existing client directory")
+        if a.apply:
+            skills.mkdir(parents=True, exist_ok=True)
+            link.parent.mkdir(exist_ok=True)
+            if not link.is_symlink():
+                link.symlink_to("../.agents/skills")
+        return ["prepare", str(skills), str(link)]
+    if a.connect == "bb":
+        cmd = bb_plan(p, a, rows)
+        if cmd and a.apply:
+            require(bb_plan(p, a, rows) == cmd, "BB changed")
+            client(*cmd)
+            require(not bb_plan(p, a, rows), "BB verification failed")
+        return cmd
+    if a.connect == "tracker":
+        require(p["board"] and p["tracker"] == "github", "project not on board")
+        require(Path(run("task-kit", "where")).resolve() == folder/"tasks.json", "wrong task-kit file")
+        config = json.loads(read(folder/"tasks.json"))
+        require(config.get("rules") and Path(config["rules"]).name == config["rules"]
+                and not indirect(folder/config["rules"]) and (folder/config["rules"]).is_file(), "configure shared tracker rules first")
+        rows = [r for r in client("task-kit", "projects") if r["name"] == p["id"]]
+        require(len(rows) == 1 and rows[0]["repo"] == p["remote"]
+                and Path(rows[0]["path"]).expanduser() == root, "tracker mismatch")
+        rules = root/"docs/agents/issue-tracker.md"
+        require(not indirect(rules), "indirect tracker file")
+        if rules.exists():
+            return []
+        cmd = ["task-kit", "rules", "put", p["id"]]
+        if a.apply:
+            run(*cmd)
+            require(rules.is_file(), "missing tracker rules")
+        return cmd
+    require(not indirect(root/".agents/skills") and not indirect(root/".claude"),
+            "indirect skills directory")
+    for item in ("pipeline", "setup-project"):
+        require(not indirect(root/".agents/skills"/item/"SKILL.md"), "indirect dev input")
+    require(not indirect(root/".agents/skills.lock.json"), "indirect skills lock")
+    if a.connect in ("dev", "skills"):
+        require(a.library and (p.get("skills") or p.get("profile") == "dev"), "expected library connection")
+        targets = json.loads(read(Path(a.library)/"skills.json"))["projects"]
+        registered = targets.get(p["id"])
+        if registered is not None:
+            require(not registered.get("remote") or origin(registered["remote"]) == origin(p.get("remote") or ""),
+                    "library origin conflict")
+            status = client("skl", "status", p["id"], "--library", a.library)
+            matches = [t for t in status["targets"] if t["id"] == p["id"]]
+            require(len(matches) == 1, "library identity conflict")
+            old = str(Path(matches[0]["root"]).expanduser())
+            if old != str(root):
+                require(a.previous == old and not guarded(Path(old), rows) and not os.path.lexists(old)
+                        and matches[0]["id"] == p["id"], "library path conflict")
+                if p.get("remote") and not registered.get("remote"):
+                    lock = root/".agents/skills.lock.json"
+                    require(not indirect(lock) and lock.is_file() and
+                            all((root/".agents/skills"/item/"SKILL.md").is_file()
+                                for item in ("pipeline", "setup-project")), "verify existing library installation")
+                cmd = ["skl", "locate", p["id"], str(root), "--library", a.library]
+                # locate writes immediately, even without the library's usual apply switch.
+                if a.apply:
+                    require(client(*cmd).get(p["id"]) == str(root), "verify library location")
+                return cmd
+            if a.connect == "skills":
+                return []
+        require(a.connect == "dev" and p["profile"] == "dev" and root.name == p["id"],
+                "check dev profile, library ID and folder")
+        cmd = ["skl", "add", str(root), "dev", "--library", a.library]
+        plan = client(*cmd)
+        require(not plan["decisions"] and all(t["id"] == p["id"] and Path(t["path"]).expanduser() == root
+                and all(item["action"] == "install" for item in t["todo"])
+                for t in plan["targets"]), "review library differences with its owner")
+        require(all(d["key"] == "config/projects/"+p["id"] for d in plan["decision"]), "unexpected targets")
+        if plan["changes"] or plan["decision"]:
+            if a.apply:
+                require(client(*cmd, "--apply")["applied"], "library not applied")
+            else:
+                return cmd + ["--apply"]
+        status = client("skl", "status", p["id"], "--library", a.library)
+        require(any(t["id"] == p["id"] and Path(t["path"]).expanduser() == root and "pack:dev" in t["items"]
+                    for t in status["targets"]), "verify library destination")
+        return cmd + ["--apply"] if plan["changes"] or plan["decision"] else []
+    require(p["profile"] == "dev", "dev profile required")
+    entry = root/"AGENTS.md"
+    require(not entry.is_symlink(), "indirect entry")
+    if entry.exists():
+        return []
+    require((root/".agents/skills/setup-project/SKILL.md").is_file(), "install dev first")
+    require(not any(os.path.lexists(root/name) for name in ("CLAUDE.md", "AGENTS.override.md")), "review existing rules")
+    text = ("# Project\n\nUse define-task for a task and pipeline for delivery. "
+            "Follow the project tracker and setup-project for local checks and release settings. "
+            "Show the checked result and wait for approval before integration or release.\n")
+    if p.get("board"):
+        tracker = root/"docs/agents/issue-tracker.md"
+        require(not indirect(tracker) and tracker.is_file(), "connect tracker first")
+        text += "\nUse [the tracker](docs/agents/issue-tracker.md).\n"
+    if a.apply:
+        with entry.open("x") as f:
+            f.write(text)
+    return ["create", str(entry)]
+
+
+def live(p, rows):
+    require(not p.get("restricted"), "route only")
+    repo = p.get("remote")
+    root = p["path"]
+    result = {"tasks": p["tracker"], "deployments": "unavailable", "versions": "unavailable"}
+    if repo:
+        for name, suffix in (("tasks", "issues"), ("deployments", "deployments"), ("versions", "releases")):
+            result[name] = "https://github.com/"+repo+"/"+suffix
+        result["environments"] = "https://api.github.com/repos/"+repo+"/environments"
+    try:
+        inspect(p)
+        if (Path(root)/".git").exists():
+            result["revision"] = run("git", "-C", root, "rev-parse", "--verify", "--quiet", "HEAD", optional=True) or "unborn"
+            result["dirty"] = bool(run("git", "-C", root, "status", "--porcelain"))
+        else:
+            result["checkout"] = "local"
+    except ValueError:
+        result["checkout"] = "unavailable"
+        result["sessions"] = "unavailable"
+        return result
+    try:
+        matches = bb_matches(p, rows)
+        require(len(matches) == 1 and matches[0][1]["path"] == root, "unknown")
+        threads = client("bb", "thread", "list", "--project", matches[0][0]["id"])
+        result["sessions"] = [{k: t[k] for k in ("id", "status", "environmentId")} for t in threads]
+    except (ValueError, KeyError, TypeError):
+        result["sessions"] = "unavailable"
+    return result
+
+
+def execute(a, registry):
+    before = read(registry)
+    require(before or a.action == "add" and not registry.exists(), "missing registry")
+    data = json.loads(before) if before else {"version": 1, "projects": []}
+    check(data)
+    if a.action in ("add", "move", "archive"):
+        update(data, a)
+    rows = []
+    for p in data["projects"]:
+        row = dict(p, path=location(p, a.machine))
+        if p["restricted"] and row["path"] != p["path"]:
+            row["paths"] = dict(p.get("paths", {}), default=p["path"])
+        rows.append(row)
+    touch_roots = a.action in ("sync", "doctor", "add", "move", "archive") or (
+        a.action == "find" and a.key.startswith(("/", "~", ".")))
+    if touch_roots:
+        for row in rows:
+            if not row["restricted"]:
+                root = Path(row["path"])
+                require(direct_repository(root), "indirect registry path")
+    if a.action == "list":
+        return rows
+    if a.action == "find":
+        return find(rows, a.key)
+    p = next((p for p in rows if p["id"] == a.key), None)
+    if a.action == "show":
+        require(p, "unknown project")
+        return dict(p, live=live(p, rows)) if a.live else p
+    new = before if before and data == json.loads(before) else encode(data)
+    files = [(registry, before, new), *outputs(data, registry.parent, new)]
+    changed = [f.name for f, old, target in files if old != target]
+    if a.action == "doctor":
+        errors = []
+        for row in rows:
+            if row["state"] == "active" and not row.get("restricted") and (not a.key or row == p):
+                try:
+                    inspect(row)
+                except ValueError as exc:
+                    errors.append(row["id"]+": "+str(exc))
+        require(not a.key or p, "unknown project")
+        require(not errors and not changed, ", ".join(errors+changed))
+        return {"ok": True, "projects": len(rows)}
+    if a.key and a.action == "sync":
+        require(a.connect, "specify a connection or run sync without an ID")
+    if a.connect:
+        require(a.action == "sync" and not changed, "run local sync first")
+        changed = connector(p, a, registry.parent, rows)
+    elif a.apply:
+        for f, old, target in files:
+            if old != target:
+                replace(f, old, target)
+    return {"changes": changed, "applied": a.apply and bool(changed)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--version", action="version", version=VERSION)
+    parser.add_argument("--registry", type=Path, default=os.getenv("PK_REGISTRY", "projects.json"))
+    parser.add_argument("--machine", default=os.getenv("PK_MACHINE", "default"))
+    parser.set_defaults(key=None, connect=None, apply=False)
+    sub = parser.add_subparsers(dest="action", required=True)
+    for name in ("list", "find", "show", "doctor", "add", "move", "archive", "sync"):
+        cmd = sub.add_parser(name, allow_abbrev=False)
+        cmd.add_argument("--json", action="store_true")
+        if name != "list":
+            cmd.add_argument("key", nargs="?" if name in ("doctor", "sync") else None)
+        if name in ("add", "move", "archive", "sync"):
+            cmd.add_argument("--apply", action="store_true")
+        if name == "show":
+            cmd.add_argument("--live", action="store_true")
+        if name == "move":
+            cmd.add_argument("path")
+        if name == "add":
+            for field in ("path", "purpose", "name", "remote", "boundary"):
+                cmd.add_argument("--"+field, required=field in ("path", "purpose"))
+            for field in ("bb", "dev", "board"):
+                cmd.add_argument("--"+field, action="store_true")
+            for field in ("alias", "related"):
+                cmd.add_argument("--"+field, action="append", default=[])
+            cmd.add_argument("--kind", default="software")
+            cmd.add_argument("--tracker", default="local")
+        if name == "sync":
+            cmd.add_argument("--connect", choices=("bb", "dev", "links", "skills", "tracker", "harness"))
+            cmd.add_argument("--host")
+            cmd.add_argument("--previous")
+            cmd.add_argument("--library")
+    a = parser.parse_args()
+    try:
+        require(not any(os.environ.get(key) for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")),
+                "unset Git selectors")
+        registry = a.registry.expanduser().absolute()
+        lock = os.open(registry.parent, os.O_RDONLY)
+        try:
+            if a.apply:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = execute(a, registry)
+        finally:
+            os.close(lock)
+        if a.action == "list" and not a.json:
+            for row in result:
+                print(row["id"], row["state"], row["path"], row["purpose"], sep="  ")
+        else:
+            print(encode(result).rstrip())
+    except (ValueError, OSError, KeyError, TypeError, IndexError, AttributeError) as error:
+        msg = str(error) if type(error) is ValueError else "invalid data, busy or unavailable"
+        print(encode({"error": msg}) if a.json else msg)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

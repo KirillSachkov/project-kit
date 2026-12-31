@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "projects": [
+    {
+      "id": "notes",
+      "name": "Notes",
+      "aliases": ["memo"],
+      "purpose": "Plain text notes",
+      "boundary": "Local files only",
+      "kind": "software",
+      "state": "active",
+      "path": "~/notes",
+      "paths": {"lab": "~/work/notes"},
+      "remote": null,
+      "related": [],
+      "tracker": "local",
+      "profile": null,
+      "restricted": false,
+      "board": false,
+      "bb": false
+    }
+  ]
+}
